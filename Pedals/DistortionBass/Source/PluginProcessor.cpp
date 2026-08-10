@@ -105,7 +105,7 @@ float DistortionBassAudioProcessor::processDistortionSample (float x) noexcept
     // agresivos que el clip exponencial anterior. La etapa se ejecuta a 2x
     // para mantener el aliasing bajo sin convertir el plugin en un DSP pesado.
     constexpr float driveShape = 1.65f;
-    constexpr float normaliser = 1.0f / std::tanh (driveShape);
+    const float normaliser = 1.0f / std::tanh (driveShape);
     return std::tanh (driveShape * x) * normaliser;
 }
 
