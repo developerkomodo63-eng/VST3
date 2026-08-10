@@ -1,0 +1,225 @@
+#include "PluginProcessor.h"
+#include "DevKomodoEditor.h"
+
+juce::AudioProcessorValueTreeState::ParameterLayout DistortionBassAudioProcessor::createParameterLayout()
+{
+    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "DRIVE", 1 }, "Drive",
+        juce::NormalisableRange<float> { 1.0f, 80.0f, 0.0f, 0.35f }, 28.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "SCOOP", 1 }, "Scoop", 0.0f, 1.0f, 0.15f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "TONE", 1 }, "Tone", 600.0f, 6000.0f, 3000.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "MIX", 1 }, "Mix", 0.0f, 1.0f, 1.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "LEVEL", 1 }, "Level", -24.0f, 6.0f, -4.0f));
+
+    return { params.begin(), params.end() };
+}
+
+DistortionBassAudioProcessor::DistortionBassAudioProcessor()
+#ifndef JucePlugin_PreferredChannelConfigurations
+     : AudioProcessor (BusesProperties()
+                     #if ! JucePlugin_IsMidiEffect
+                      #if ! JucePlugin_IsSynth
+                       .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                      #endif
+                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true)
+                     #endif
+                       )
+#endif
+{
+}
+
+DistortionBassAudioProcessor::~DistortionBassAudioProcessor()
+{
+}
+
+void DistortionBassAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    currentSampleRate = sampleRate;
+
+    juce::dsp::ProcessSpec spec;
+    spec.sampleRate = sampleRate;
+    spec.maximumBlockSize = (juce::uint32) samplesPerBlock;
+    spec.numChannels = (juce::uint32) getTotalNumOutputChannels();
+
+    hpFilter.prepare(spec);
+    hpFilter.setType(juce::dsp::StateVariableTPTFilterType::highpass);
+    hpFilter.setCutoffFrequency(40.0f);
+
+    lpFilter.prepare(spec);
+    lpFilter.setType(juce::dsp::StateVariableTPTFilterType::lowpass);
+
+    scoopFilters.resize ((size_t) spec.numChannels);
+    for (auto& f : scoopFilters)
+        f.reset();
+
+    oversampler = std::make_unique<juce::dsp::Oversampling<float>>(
+        (size_t) spec.numChannels,
+        1,
+        juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,
+        false);
+    oversampler->initProcessing((size_t) samplesPerBlock);
+    setLatencySamples ((int) oversampler->getLatencyInSamples());
+
+    dcBlockerX1.assign((size_t) spec.numChannels, 0.0f);
+    dcBlockerY1.assign((size_t) spec.numChannels, 0.0f);
+
+    dryBuffer.setSize ((int) spec.numChannels, samplesPerBlock);
+}
+
+void DistortionBassAudioProcessor::releaseResources()
+{
+}
+
+bool DistortionBassAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+  #if JucePlugin_IsMidiEffect
+    juce::ignoreUnused (layouts);
+    return true;
+  #else
+    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::mono()
+     && layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
+        return false;
+
+   #if ! JucePlugin_IsSynth
+    if (layouts.getMainOutputChannelSet() != layouts.getMainInputChannelSet())
+        return false;
+   #endif
+
+    return true;
+  #endif
+}
+
+float DistortionBassAudioProcessor::processDistortionSample (float x) noexcept
+{
+    // Soft clip simetrico: conserva transitorios y genera menos armonicos
+    // agresivos que el clip exponencial anterior. La etapa se ejecuta a 2x
+    // para mantener el aliasing bajo sin convertir el plugin en un DSP pesado.
+    constexpr float driveShape = 1.65f;
+    constexpr float normaliser = 1.0f / std::tanh (driveShape);
+    return std::tanh (driveShape * x) * normaliser;
+}
+
+void DistortionBassAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+{
+    juce::ignoreUnused (midiMessages);
+    juce::ScopedNoDenormals noDenormals;
+
+    const int totalNumInputChannels  = getTotalNumInputChannels();
+    const int totalNumOutputChannels = getTotalNumOutputChannels();
+
+    for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
+        buffer.clear (i, 0, buffer.getNumSamples());
+
+    const float driveControl = apvts.getRawParameterValue("DRIVE")->load();
+    // El control es deliberadamente no lineal: evita que la zona media del
+    // knob mande una ganancia absurda al saturador. 1..80 se traduce a aprox.
+    // 1..19x, dejando bastante recorrido util antes del maximo.
+    const float drive = 1.0f + 18.0f * std::pow (driveControl / 80.0f, 1.55f);
+    const float scoop      = apvts.getRawParameterValue("SCOOP")->load();
+    const float toneCutoff = apvts.getRawParameterValue("TONE")->load();
+    const float mix        = apvts.getRawParameterValue("MIX")->load();
+    const float levelDb    = apvts.getRawParameterValue("LEVEL")->load();
+    const float outputGain = juce::Decibels::decibelsToGain(levelDb);
+
+    lpFilter.setCutoffFrequency(toneCutoff);
+
+    // Actualiza coeficientes solo cuando Scoop cambia. Crear Coefficients
+    // dentro de cada processBlock() implicaba una pequena allocation en el
+    // hilo de audio aunque el usuario no tocara ningun control.
+    if (std::abs (scoop - lastScoop) > 0.0001f)
+    {
+        auto scoopCoeffs = juce::dsp::IIR::Coefficients<float>::makePeakFilter(
+            currentSampleRate, 450.0f, 0.8f,
+            juce::Decibels::decibelsToGain (-9.0f * scoop));
+        for (auto& f : scoopFilters)
+            *f.coefficients = *scoopCoeffs;
+        lastScoop = scoop;
+    }
+
+    const int numSamples = buffer.getNumSamples();
+
+    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+        dryBuffer.copyFrom (channel, 0, buffer, channel, 0, numSamples);
+
+    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    {
+        float* channelData = buffer.getWritePointer (channel);
+        for (int sample = 0; sample < numSamples; ++sample)
+            channelData[sample] = hpFilter.processSample (channel, channelData[sample]);
+    }
+
+    juce::dsp::AudioBlock<float> block (buffer);
+    juce::dsp::AudioBlock<float> oversampledBlock = oversampler->processSamplesUp (block);
+
+    const auto numOSChannels = oversampledBlock.getNumChannels();
+    const auto numOSSamples  = oversampledBlock.getNumSamples();
+
+    for (size_t channel = 0; channel < numOSChannels; ++channel)
+    {
+        float* data = oversampledBlock.getChannelPointer (channel);
+
+        for (size_t sample = 0; sample < numOSSamples; ++sample)
+        {
+            const float drivenSample = data[sample] * drive;
+            data[sample] = processDistortionSample (drivenSample);
+        }
+    }
+
+    oversampler->processSamplesDown (block);
+
+    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    {
+        float* channelData = buffer.getWritePointer (channel);
+        const float* dry = dryBuffer.getReadPointer (channel);
+        float& x1 = dcBlockerX1[(size_t) channel];
+        float& y1 = dcBlockerY1[(size_t) channel];
+
+        for (int sample = 0; sample < numSamples; ++sample)
+        {
+            float scooped = scoopFilters[(size_t) channel].processSample (channelData[sample]);
+            float toneSample = lpFilter.processSample (channel, scooped);
+
+            const float x0 = toneSample;
+            const float y0 = x0 - x1 + dcBlockerR * y1;
+            x1 = x0;
+            y1 = y0;
+
+            channelData[sample] = (dry[sample] * (1.0f - mix) + y0 * mix) * outputGain;
+        }
+    }
+}
+
+juce::AudioProcessorEditor* DistortionBassAudioProcessor::createEditor()
+{
+    return new DevKomodoEditor(*this, apvts, JucePlugin_Name);
+}
+
+void DistortionBassAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml (state.createXml());
+    copyXmlToBinary (*xml, destData);
+}
+
+void DistortionBassAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    std::unique_ptr<juce::XmlElement> xmlState (getXmlFromBinary (data, sizeInBytes));
+    if (xmlState.get() != nullptr)
+        if (xmlState->hasTagName (apvts.state.getType()))
+            apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new DistortionBassAudioProcessor();
+}
